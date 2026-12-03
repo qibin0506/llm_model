@@ -44,8 +44,10 @@ class KVCache:
     def get_seq_len(self, layer_idx: Optional[int] = None):
         if layer_idx is not None:
             if self.max_capacity > 0:
-                if layer_idx < len(self.lengths):
+                if layer_idx < len(self.lengths) and self.key_cache[layer_idx] is not None:
                     return self.lengths[layer_idx]
+                if layer_idx in self.recurrent_cache and self.recurrent_cache[layer_idx] is not None:
+                    return self.seen_tokens
                 return 0
 
             empty_cache = (
@@ -53,7 +55,11 @@ class KVCache:
                     or len(self.key_cache) <= layer_idx
                     or self.key_cache[layer_idx] is None
             )
-            return self.key_cache[layer_idx].shape[-2] if not empty_cache else 0
+            if not empty_cache:
+                return self.key_cache[layer_idx].shape[-2]
+            if layer_idx in self.recurrent_cache and self.recurrent_cache[layer_idx] is not None:
+                return self.seen_tokens
+            return 0
 
         return self.seen_tokens
 

@@ -18,6 +18,7 @@ _SUPPORT_IMPL = ('fla', 'default')
 class ShortConvolution(nn.Module):
     def __init__(self, hidden_size: int, kernel_size: int = 4, bias: bool = False):
         super().__init__()
+        assert kernel_size >= 1, f"kernel_size ({kernel_size}) must be >= 1"
         self.kernel_size = kernel_size
         self.conv = nn.Conv1d(
             in_channels=hidden_size, out_channels=hidden_size,
@@ -45,16 +46,19 @@ class ShortConvolution(nn.Module):
 
     def forward(self, x: torch.Tensor, conv_state: Optional[torch.Tensor] = None):
         x_t = x.transpose(1, 2)
-        if conv_state is not None:
+        state_len = self.kernel_size - 1
+        if state_len == 0:
+            out = self.conv(x_t).transpose(1, 2)
+            return out, x_t[:, :, :0]
+        if conv_state is not None and conv_state.shape[-1] > 0:
             x_cat = torch.cat([conv_state, x_t], dim=-1)
-            new_conv_state = x_cat[:, :, -(self.kernel_size - 1):]
-            out = self.conv(x_cat)
-            out = out.transpose(1, 2)
+            new_conv_state = x_cat[:, :, -state_len:]
+            out = self.conv(x_cat).transpose(1, 2)
             return out, new_conv_state
         else:
-            x_padded = F.pad(x_t, (self.kernel_size - 1, 0))
+            x_padded = F.pad(x_t, (state_len, 0))
             out = self.conv(x_padded).transpose(1, 2)
-            new_conv_state = x_padded[:, :, -(self.kernel_size - 1):]
+            new_conv_state = x_padded[:, :, -state_len:]
             return out, new_conv_state
 
 
@@ -251,7 +255,7 @@ class GatedDeltaNet(nn.Module):
         g_decay = -self.A_log.float().exp() * F.softplus(alpha_logits + self.dt_bias.float())  # (b, t, h)
 
         if padding_mask is not None:
-            mask_t = padding_mask[:, -t:]
+            mask_t = padding_mask[:, -t:].to(device=q.device)
             mask_d = mask_t.unsqueeze(-1).to(q.dtype)
             q = q * mask_d
             k = k * mask_d

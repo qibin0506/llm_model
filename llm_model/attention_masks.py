@@ -42,7 +42,7 @@ def _make_causal_mask(
     Make causal mask used for bi-directional self-attention.
     """
     bsz, tgt_len = input_ids_shape
-    mask = torch.full((tgt_len, tgt_len), torch.finfo(dtype).min, device=device)
+    mask = torch.full((tgt_len, tgt_len), torch.finfo(dtype).min, dtype=dtype, device=device)
     # (0, 1, 2, 3, 4 ...)
     mask_cond = torch.arange(mask.size(-1), device=device)
     # mask_cond shape (5) expand to (5, 5)
@@ -67,7 +67,6 @@ def _make_causal_mask(
     #   ...
     #   [0, 0, 0, 0, 0]]
     mask.masked_fill_(mask_cond < (mask_cond + 1).view(mask.size(-1), 1), 0)
-    mask = mask.to(dtype)
 
     if past_key_values_length > 0:
         mask = torch.cat([torch.zeros(tgt_len, past_key_values_length, dtype=dtype, device=device), mask], dim=-1)
@@ -115,12 +114,21 @@ def prepare_decoder_attention_mask(
             device
         )
 
-        # tensor([[[[     0., -65504., -65504.,    -inf],
-        #           [     0.,      0., -65504.,    -inf],
-        #           [     0.,      0.,      0.,    -inf],
+        min_val = torch.finfo(dtype).min
+        # tensor([[[[     0., -65504., -65504., -65504.],
+        #           [     0.,      0., -65504., -65504.],
+        #           [     0.,      0.,      0., -65504.],
         #           [     0.,      0.,      0., -65504.]]]], dtype=torch.float16)
-        combined_attention_mask = (
-            expanded_attn_mask if combined_attention_mask is None else expanded_attn_mask + combined_attention_mask
-        )
+        if combined_attention_mask is None:
+            combined_attention_mask = expanded_attn_mask
+        else:
+            combined_attention_mask = torch.minimum(expanded_attn_mask, combined_attention_mask)
+
+        all_masked = (combined_attention_mask == min_val).all(dim=-1, keepdim=True)
+        if past_key_values_length == 0 and input_shape[-1] == combined_attention_mask.shape[-1]:
+            diag = torch.eye(input_shape[-1], dtype=torch.bool, device=device)[None, None, :, :]
+            combined_attention_mask = combined_attention_mask.masked_fill(all_masked & diag, 0.0)
+        else:
+            combined_attention_mask[..., 0:1] = combined_attention_mask[..., 0:1].masked_fill(all_masked, 0.0)
 
     return combined_attention_mask

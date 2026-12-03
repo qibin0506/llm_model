@@ -150,7 +150,20 @@ class MoE(nn.Module):
         topk_idx, topk_weight, aux_loss = self.gate(hidden_states, padding_mask)
 
         if self.config.moe_config.drop_tokens:
-            tokens = topk_idx.numel()
+            if padding_mask is not None:
+                seq_len = orig_shape[1] if len(orig_shape) == 3 else orig_shape[0]
+                if padding_mask.shape[-1] > seq_len:
+                    current_padding_mask = padding_mask[..., -seq_len:]
+                else:
+                    current_padding_mask = padding_mask
+
+                valid_token_mask = current_padding_mask.to(
+                    dtype=torch.bool, device=topk_idx.device
+                ).reshape(-1, 1)
+                topk_idx = topk_idx.masked_fill(~valid_token_mask, -1)
+                topk_weight = topk_weight * valid_token_mask.to(topk_weight.dtype)
+
+            tokens = max(int((topk_idx >= 0).sum().item()), 1)
             capacity = math.ceil(
                 self.config.moe_config.capacity_factor * tokens / self.experts_per_rank
             )
@@ -164,7 +177,7 @@ class MoE(nn.Module):
 
             position_in_expert = torch.cumsum(one_hot, dim=0) - 1
             position_in_expert = position_in_expert.gather(1, safe_expert.unsqueeze(-1)).squeeze(-1)
-            mask = (position_in_expert < capacity).reshape(topk_idx.shape)
+            mask = (valid_mask & (position_in_expert < capacity)).reshape(topk_idx.shape)
 
             topk_weight = topk_weight * mask.to(topk_weight.dtype)
             topk_idx = topk_idx.masked_fill(~mask, -1)
@@ -201,22 +214,17 @@ class MoE(nn.Module):
 
     @torch.no_grad()
     def moe_infer(self, x, topk_ids, topk_weight):
-        cnts = topk_ids.new_zeros((topk_ids.shape[0], len(self.experts)))
-
-        valid_mask = topk_ids >= 0
-        cnts.scatter_(1, topk_ids.clamp(min=0), valid_mask.to(cnts.dtype))
-        tokens_per_expert = cnts.sum(dim=0)
-
         flat_ids = topk_ids.reshape(-1)
         valid_mask = flat_ids >= 0
+        tokens_per_expert = torch.bincount(
+            flat_ids[valid_mask], minlength=len(self.experts)
+        ).cpu().tolist()
 
         safe_ids = flat_ids.clone()
         safe_ids[~valid_mask] = self.experts_per_rank
 
         idxs = safe_ids.argsort()
         sorted_tokens = x[idxs // topk_ids.shape[1]]
-
-        tokens_per_expert = tokens_per_expert.cpu().tolist()
 
         outputs = []
         start_idx = 0

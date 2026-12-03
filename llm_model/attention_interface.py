@@ -1,4 +1,3 @@
-import inspect
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -85,7 +84,7 @@ def default_attention_forward(
     if attention_mask is not None:
         attn_scores = attn_scores + attention_mask
 
-    attn_weights = attn_scores.softmax(-1)
+    attn_weights = F.softmax(attn_scores, dim=-1, dtype=torch.float32).to(q.dtype)
     if module.training:
         attn_weights = F.dropout(attn_weights, p=drop_rate)
 

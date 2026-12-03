@@ -15,7 +15,10 @@ from .gated_deltanet import GatedDeltaNet, ShortConvolution
 def _parse_hybrid_ratio(ratio: str) -> Tuple[int, int]:
     parts = ratio.split(':')
     if len(parts) == 2:
-        return int(parts[0]), int(parts[1])
+        gd_count, sa_count = int(parts[0]), int(parts[1])
+        if gd_count < 0 or sa_count < 0 or (gd_count + sa_count) <= 0:
+            raise ValueError("hybrid_ratio components must be non-negative integers with sum > 0")
+        return gd_count, sa_count
     raise ValueError("hybrid_ratio must be set to x:y")
 
 
@@ -77,7 +80,7 @@ class RotaryEmbedding(nn.Module):
     def __init__(self, config: Optional[Config] = None, device = None):
         super().__init__()
 
-        if config is not None and config.rope_config.rope_type is not None:
+        if config is not None and config.rope_config is not None and config.rope_config.rope_type is not None:
             self.rope_type = config.rope_config.rope_type
         else:
             self.rope_type = "default"
@@ -106,8 +109,8 @@ class RotaryEmbedding(nn.Module):
             self.register_buffer("inv_freq", inv_freq, persistent=False)
             self.max_seq_len_cached = seq_len
 
-        if seq_len < self.original_max_seq_len and self.max_seq_len_cached > self.original_max_seq_len:  # reset
-            self.register_buffer("inv_freq", self.original_inv_freq, persistent=False)
+        if seq_len <= self.original_max_seq_len and self.max_seq_len_cached > self.original_max_seq_len:  # reset
+            self.register_buffer("inv_freq", self.original_inv_freq.clone().to(device), persistent=False)
             self.max_seq_len_cached = self.original_max_seq_len
 
     @torch.no_grad()
@@ -140,7 +143,6 @@ class Attention(nn.Module):
         self.hidden_size = config.hidden_size
         is_hybrid_softmax = (config.attention_type == 'hybrid' and _resolve_layer_attn_type(config, layer_idx) == 'softmax')
 
-        # 与 RoPE 共用同一套解析逻辑，混合架构下各 hybrid_softmax_* 字段独立生效
         self.num_heads, self.num_key_value_heads, self.head_size, self.is_gated = _resolve_softmax_attn_dims(
             config, is_hybrid_softmax
         )
@@ -267,7 +269,7 @@ class DecoderLayer(nn.Module):
         if self.attn_res_config is not None:
             # block_size = num_hidden_layers / attn_res_num_blocks
             self.layers_per_block = config.num_hidden_layers // self.attn_res_config.num_blocks
-            self.attn_res_agg = BlockAttnRes(config)
+            self.attn_res_agg = BlockAttnRes(config) if layer_idx > 0 else None
             self.mlp_res_agg = BlockAttnRes(config)
 
     def forward(
@@ -306,7 +308,7 @@ class DecoderLayer(nn.Module):
         if self.attn_res_config is not None:
             # Block Attention Residuals
             partial_block = hidden_states
-            h = self.attn_res_agg(blocks, partial_block)
+            h = self.attn_res_agg(blocks, partial_block) if self.attn_res_agg is not None else partial_block
             if self.layer_idx % self.layers_per_block == 0:
                 blocks.append(partial_block)
                 partial_block = None
@@ -347,6 +349,7 @@ class LlmModel(nn.Module):
         self._checkpoint_func = None
 
         if config.attn_res_config is not None:
+            assert config.attn_res_config.num_blocks > 0, "attn_res_config.num_blocks must be > 0"
             assert config.num_hidden_layers % config.attn_res_config.num_blocks == 0
 
         self.rotary_emb = RotaryEmbedding(config=config)
@@ -366,23 +369,40 @@ class LlmModel(nn.Module):
     def _init_weights(self, module: nn.Module):
         std = self.config.initializer_range
 
+        def _with_gathered(params, fn):
+            ds_params = [p for p in params if hasattr(p, "ds_id")]
+            if ds_params:
+                import deepspeed
+                with deepspeed.zero.GatheredParameters(ds_params, modifier_rank=0):
+                    if all(p.numel() > 0 for p in params):
+                        fn()
+            else:
+                fn()
+
         if isinstance(module, nn.Linear):
-            module.weight.data.normal_(mean=0.0, std=std)
-            if module.bias is not None:
-                module.bias.data.zero_()
+            params = [module.weight] + ([module.bias] if module.bias is not None else [])
+            def _init_linear():
+                module.weight.data.normal_(mean=0.0, std=std)
+                if module.bias is not None:
+                    module.bias.data.zero_()
+            _with_gathered(params, _init_linear)
         elif isinstance(module, nn.Embedding):
-            module.weight.data.normal_(mean=0.0, std=std)
-            if module.padding_idx is not None:
-                module.weight.data[module.padding_idx].zero_()
+            def _init_embedding():
+                module.weight.data.normal_(mean=0.0, std=std)
+                if module.padding_idx is not None:
+                    module.weight.data[module.padding_idx].zero_()
+            _with_gathered([module.weight], _init_embedding)
         elif isinstance(module, nn.MultiheadAttention):
             # This uses torch's original init
-            module._reset_parameters()
+            _with_gathered(list(module.parameters()), module._reset_parameters)
         elif isinstance(module, GatedDeltaNet):
-            nn.init.ones_(module.dt_bias)
-            with torch.no_grad():
-                module.A_log.copy_(
-                    torch.empty(module.num_heads, device=module.A_log.device).uniform_(0.01, 16).log_()
-                )
+            def _init_gdn():
+                nn.init.ones_(module.dt_bias)
+                with torch.no_grad():
+                    module.A_log.copy_(
+                        torch.empty(module.num_heads, device=module.A_log.device).uniform_(0.01, 16).log_()
+                    )
+            _with_gathered([module.dt_bias, module.A_log], _init_gdn)
         elif isinstance(module, ShortConvolution):
             module._smooth_initialization()
 
@@ -503,20 +523,18 @@ class LlmModel(nn.Module):
                     device=inputs_embeds.device
                 ).unsqueeze(0).expand(batch_size, -1)
 
-        if attention_mask is None:
-            # (batch_size, past_seen_tokens+seq_len), all true, no paddings for mask
-            causal_attention_mask = torch.ones((batch_size, full_seq_len), dtype=torch.bool, device=inputs_embeds.device)
-        else:
-            causal_attention_mask = attention_mask
+        no_padding = attention_mask is None or has_padding is False
+        layer_padding_mask = None if no_padding else attention_mask
 
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
 
         can_skip_causal_matrix = False
         if self.config.attention_type == 'gated_deltanet':
             can_skip_causal_matrix = True
-        elif seq_len > 1 and past_seen_tokens == 0 and supports_fused_causal_mask(self.config):
-            if attention_mask is None or has_padding is False:
-                # 无 Padding 时直接走 SDPA is_causal=True (启用 FlashAttention-2)，省去 [B, 1, S, S] 显存，且零 GPU-CPU 同步开销
+        elif no_padding:
+            if seq_len == 1:
+                can_skip_causal_matrix = True
+            elif past_seen_tokens == 0 and supports_fused_causal_mask(self.config):
                 can_skip_causal_matrix = True
 
         if can_skip_causal_matrix:
@@ -524,7 +542,7 @@ class LlmModel(nn.Module):
         else:
             # (bsz, 1, seq_len, full_seq_len)
             causal_mask = prepare_decoder_attention_mask(
-                attention_mask=causal_attention_mask,
+                attention_mask=layer_padding_mask,
                 input_shape=(batch_size, seq_len),
                 past_key_values_length=past_seen_tokens,
                 dtype=inputs_embeds.dtype,
@@ -542,12 +560,12 @@ class LlmModel(nn.Module):
                 if blocks is not None:
                     layer_outputs = self._checkpoint_func(
                         custom_forward,
-                        hidden_states, causal_mask, causal_attention_mask, cos, sin, *blocks
+                        hidden_states, causal_mask, layer_padding_mask, cos, sin, *blocks
                     )
                 else:
                     layer_outputs = self._checkpoint_func(
                         custom_forward,
-                        hidden_states, causal_mask, causal_attention_mask, cos, sin
+                        hidden_states, causal_mask, layer_padding_mask, cos, sin
                     )
 
                 if not isinstance(layer_outputs, tuple):
@@ -569,7 +587,7 @@ class LlmModel(nn.Module):
                     hidden_states=hidden_states,
                     position_embeddings=position_embeddings,
                     attention_mask=causal_mask,
-                    padding_mask=causal_attention_mask,
+                    padding_mask=layer_padding_mask,
                     past_key_values=past_key_values,
                     blocks=blocks
                 )

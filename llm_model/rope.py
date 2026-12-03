@@ -12,7 +12,12 @@ def _resolve_softmax_attn_dims(config: Config, is_hybrid_softmax: bool) -> Tuple
     """
     if is_hybrid_softmax:
         num_heads = config.hybrid_softmax_num_heads or config.num_attention_heads
-        num_kv_heads = config.hybrid_softmax_num_kv_heads or config.num_key_value_heads or num_heads
+        if config.hybrid_softmax_num_kv_heads is not None:
+            num_kv_heads = config.hybrid_softmax_num_kv_heads
+        elif config.hybrid_softmax_num_heads is not None and not getattr(config, "_num_kv_heads_explicit", False):
+            num_kv_heads = num_heads
+        else:
+            num_kv_heads = config.num_key_value_heads or num_heads
         head_dim = config.hybrid_softmax_head_dim or config.head_dim or (config.hidden_size // num_heads)
         is_gated = config.hybrid_softmax_gated
     else:
@@ -42,11 +47,12 @@ def _compute_default_rope_parameters(
         Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
         post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
     """
-    base = config.rope_config.rope_theta
-    partial_rotary_factor = config.rope_config.partial_rotary_factor
+    base = config.rope_config.rope_theta if config.rope_config is not None else 10000.0
+    partial_rotary_factor = config.rope_config.partial_rotary_factor if config.rope_config is not None else 1.0
 
     _, _, head_dim, _ = _resolve_softmax_attn_dims(config, config.attention_type == 'hybrid')
     dim = int(head_dim * partial_rotary_factor)
+    assert dim > 0 and dim % 2 == 0, f"RoPE rotary dim ({dim}) must be a positive even integer"
 
     attention_factor = 1.0  # Unused in this type of RoPE
 
@@ -73,11 +79,12 @@ def _compute_dynamic_ntk_parameters(
         Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
         post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
     """
-    base = config.rope_config.rope_theta
-    partial_rotary_factor = config.rope_config.partial_rotary_factor
+    base = config.rope_config.rope_theta if config.rope_config is not None else 10000.0
+    partial_rotary_factor = config.rope_config.partial_rotary_factor if config.rope_config is not None else 1.0
     _, _, head_dim, _ = _resolve_softmax_attn_dims(config, config.attention_type == 'hybrid')
 
     dim = int(head_dim * partial_rotary_factor)
+    assert dim > 0 and dim % 2 == 0, f"RoPE rotary dim ({dim}) must be a positive even integer"
     max_position_embeddings = config.max_position_embeddings
     factor = config.rope_config.factor
 
@@ -112,11 +119,12 @@ def _compute_yarn_parameters(
         Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
         post-processing scaling factor applied to the computed cos/sin.
     """
-    base = config.rope_config.rope_theta
-    partial_rotary_factor = config.rope_config.partial_rotary_factor
+    base = config.rope_config.rope_theta if config.rope_config is not None else 10000.0
+    partial_rotary_factor = config.rope_config.partial_rotary_factor if config.rope_config is not None else 1.0
     _, _, head_dim, _ = _resolve_softmax_attn_dims(config, config.attention_type == 'hybrid')
 
     dim = int(head_dim * partial_rotary_factor)
+    assert dim > 0 and dim % 2 == 0, f"RoPE rotary dim ({dim}) must be a positive even integer"
     factor = config.rope_config.factor
     attention_factor = config.rope_config.attention_factor
     mscale = config.rope_config.mscale

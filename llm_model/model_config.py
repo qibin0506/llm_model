@@ -1,4 +1,4 @@
-from typing import Optional, Callable, Tuple
+from typing import Optional, Callable
 from dataclasses import dataclass, field
 import torch
 
@@ -167,6 +167,7 @@ class Config:
     hybrid_softmax_gated: bool = False
 
     def __post_init__(self):
+        self._num_kv_heads_explicit = self.num_key_value_heads is not None
         if self.num_key_value_heads is None:
             self.num_key_value_heads = self.num_attention_heads
 
