@@ -149,7 +149,7 @@ def _compute_yarn_parameters(
         if mscale and mscale_all_dim:
             attention_factor = float(get_mscale(factor, mscale) / get_mscale(factor, mscale_all_dim))
         else:
-            attention_factor = get_mscale(factor)
+            attention_factor = get_mscale(factor, mscale) if mscale is not None else get_mscale(factor)
 
     # Optional config options
     # beta_fast/beta_slow: as suggested in the paper, default to 32/1 (correspondingly)

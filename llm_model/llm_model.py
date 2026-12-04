@@ -8,7 +8,7 @@ from .rope import ROPE_INIT_FUNCTIONS, apply_rotary_pos_emb, _resolve_softmax_at
 from .norm import RMSNorm
 from .kv_cache import KVCache
 from .attention_masks import prepare_decoder_attention_mask
-from .sparse_moe import MoE
+from .sparse_moe import MoE, MoEGate
 from .gated_deltanet import GatedDeltaNet, ShortConvolution
 
 
@@ -352,14 +352,21 @@ class LlmModel(nn.Module):
             assert config.attn_res_config.num_blocks > 0, "attn_res_config.num_blocks must be > 0"
             assert config.num_hidden_layers % config.attn_res_config.num_blocks == 0
 
-        self.rotary_emb = RotaryEmbedding(config=config)
+        has_softmax_layer = any(
+            _resolve_layer_attn_type(config, idx) == 'softmax' for idx in range(config.num_hidden_layers)
+        )
+        self.rotary_emb = RotaryEmbedding(config=config) if has_softmax_layer else None
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
             [DecoderLayer(config, idx) for idx in range(config.num_hidden_layers)])
 
+        self.final_res_agg = BlockAttnRes(config) if config.attn_res_config is not None else None
         self.head_norm = RMSNorm(config.hidden_size, config.norm_eps)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=config.lm_head_bias)
+
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.embed_tokens.weight
 
         self.apply(self._init_weights)
 
@@ -380,12 +387,16 @@ class LlmModel(nn.Module):
                 fn()
 
         if isinstance(module, nn.Linear):
-            params = [module.weight] + ([module.bias] if module.bias is not None else [])
-            def _init_linear():
-                module.weight.data.normal_(mean=0.0, std=std)
-                if module.bias is not None:
-                    module.bias.data.zero_()
-            _with_gathered(params, _init_linear)
+            skip_weight = self.config.tie_word_embeddings and module is self.lm_head
+            params = ([] if skip_weight else [module.weight]) + ([module.bias] if module.bias is not None else [])
+            if params:
+                def _init_linear():
+                    if not skip_weight:
+                        module.weight.data.normal_(mean=0.0, std=std)
+                    if module.bias is not None:
+                        module.bias.data.zero_()
+
+                _with_gathered(params, _init_linear)
         elif isinstance(module, nn.Embedding):
             def _init_embedding():
                 module.weight.data.normal_(mean=0.0, std=std)
@@ -405,6 +416,10 @@ class LlmModel(nn.Module):
             _with_gathered([module.dt_bias, module.A_log], _init_gdn)
         elif isinstance(module, ShortConvolution):
             module._smooth_initialization()
+        elif isinstance(module, MoEGate):
+            def _init_moe_gate():
+                module.weight.data.normal_(mean=0.0, std=std)
+            _with_gathered([module.weight], _init_moe_gate)
 
     def gradient_checkpointing_enable(self, checkpoint_func = None):
         self.is_gradient_checkpointing = True
@@ -427,31 +442,24 @@ class LlmModel(nn.Module):
             padding_mask = inputs[2]
             cos = inputs[3]
             sin = inputs[4]
-            num_input_blocks = len(inputs) - 5
 
             if self.config.attn_res_config is not None:
                 blocks = list(inputs[5:])
             else:
                 blocks = None
 
-            out_h, out_aux, out_blocks = module(
+            out_h, out_aux, _ = module(
                 hidden_states=hidden_states,
-                position_embeddings=(cos, sin),
+                position_embeddings=(cos, sin) if (cos is not None and sin is not None) else None,
                 attention_mask=attention_mask,
                 padding_mask=padding_mask,
                 past_key_values=None,
                 blocks=blocks
             )
 
-            res = [out_h]
             if out_aux is not None:
-                res.append(out_aux)
-
-            if out_blocks is not None and blocks is not None:
-                if len(out_blocks) > num_input_blocks:
-                    res.append(out_blocks[-1])
-
-            return tuple(res) if len(res) > 1 else res[0]
+                return out_h, out_aux
+            return out_h
 
         return custom_forward
 
@@ -512,8 +520,14 @@ class LlmModel(nn.Module):
         past_seen_tokens = past_key_values.get_seq_len() if past_key_values is not None else 0
         full_seq_len = past_seen_tokens + seq_len
 
+        if attention_mask is not None:
+            attention_mask = attention_mask.to(device=inputs_embeds.device)
+            assert attention_mask.shape[-1] == full_seq_len, (
+                f"attention_mask last dim ({attention_mask.shape[-1]}) must match full_seq_len ({full_seq_len})"
+            )
+
         if position_ids is None:
-            if attention_mask is not None and has_padding is not False and attention_mask.shape[-1] == full_seq_len:
+            if attention_mask is not None and has_padding is not False:
                 position_ids = (attention_mask.long().cumsum(dim=-1) - 1).clamp(min=0)
                 position_ids = position_ids[:, -seq_len:]
             else:
@@ -522,11 +536,13 @@ class LlmModel(nn.Module):
                     full_seq_len,
                     device=inputs_embeds.device
                 ).unsqueeze(0).expand(batch_size, -1)
+        else:
+            position_ids = position_ids.to(device=inputs_embeds.device)
 
         no_padding = attention_mask is None or has_padding is False
         layer_padding_mask = None if no_padding else attention_mask
 
-        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
+        position_embeddings = self.rotary_emb(inputs_embeds, position_ids) if self.rotary_emb is not None else None
 
         can_skip_causal_matrix = False
         if self.config.attention_type == 'gated_deltanet':
@@ -550,12 +566,21 @@ class LlmModel(nn.Module):
             )
 
         hidden_states = inputs_embeds
+        if (
+                self.is_gradient_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+                and not hidden_states.requires_grad
+        ):
+            hidden_states = hidden_states.detach().requires_grad_(True)
+
         aux_losses = ()
         blocks = [] if self.config.attn_res_config is not None else None
 
         for layer in self.layers:
             if self.is_gradient_checkpointing and self.training and torch.is_grad_enabled():
-                cos, sin = position_embeddings
+                prev_hidden_states = hidden_states
+                cos, sin = position_embeddings if position_embeddings is not None else (None, None)
                 custom_forward = self._create_custom_forward(layer)
                 if blocks is not None:
                     layer_outputs = self._checkpoint_func(
@@ -568,20 +593,13 @@ class LlmModel(nn.Module):
                         hidden_states, causal_mask, layer_padding_mask, cos, sin
                     )
 
-                if not isinstance(layer_outputs, tuple):
-                    layer_outputs = (layer_outputs,)
-
-                hidden_states = layer_outputs[0]
-                output_idx = 1
-
-                if isinstance(layer.mlp, MoE):
-                    aux_loss = layer_outputs[output_idx]
-                    output_idx += 1
+                if isinstance(layer_outputs, tuple):
+                    hidden_states, aux_loss = layer_outputs
                 else:
-                    aux_loss = None
+                    hidden_states, aux_loss = layer_outputs, None
 
-                if blocks is not None and len(layer_outputs) > output_idx:
-                    blocks.append(layer_outputs[output_idx])
+                if blocks is not None and layer.layer_idx % layer.layers_per_block == 0:
+                    blocks.append(prev_hidden_states)
             else:
                 hidden_states, aux_loss, blocks = layer(
                     hidden_states=hidden_states,
@@ -594,6 +612,9 @@ class LlmModel(nn.Module):
 
             if aux_loss is not None:
                 aux_losses += (aux_loss,)
+
+        if self.final_res_agg is not None:
+            hidden_states = self.final_res_agg(blocks, hidden_states)
 
         # (batch, seq_len, hidden_size)
         hidden_states = self.head_norm(hidden_states)

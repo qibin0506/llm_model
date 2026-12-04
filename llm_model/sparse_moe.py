@@ -101,7 +101,12 @@ class MoEGate(nn.Module):
                 ce = mask_ce.sum(dim=1) / (actual_seq_lens * self.top_k / self.n_routed_experts)
                 mean_scores = scores_for_seq_aux.sum(dim=1) / actual_seq_lens
 
-                aux_loss = (ce * mean_scores).sum(dim=1).mean()
+                seq_valid = valid_mask_2d.any(dim=1)
+                per_seq_aux = (ce * mean_scores).sum(dim=1)
+                aux_loss = (
+                        torch.where(seq_valid, per_seq_aux, torch.zeros_like(per_seq_aux)).sum()
+                        / seq_valid.float().sum().clamp(min=1.0)
+                )
             else:
                 topk_idx_valid = topk_idx[valid_mask_flat]
                 scores_valid = scores[valid_mask_flat]
@@ -149,7 +154,7 @@ class MoE(nn.Module):
 
         topk_idx, topk_weight, aux_loss = self.gate(hidden_states, padding_mask)
 
-        if self.config.moe_config.drop_tokens:
+        if self.config.moe_config.drop_tokens and self.training:
             if padding_mask is not None:
                 seq_len = orig_shape[1] if len(orig_shape) == 3 else orig_shape[0]
                 if padding_mask.shape[-1] > seq_len:
@@ -163,10 +168,10 @@ class MoE(nn.Module):
                 topk_idx = topk_idx.masked_fill(~valid_token_mask, -1)
                 topk_weight = topk_weight * valid_token_mask.to(topk_weight.dtype)
 
-            tokens = max(int((topk_idx >= 0).sum().item()), 1)
-            capacity = math.ceil(
-                self.config.moe_config.capacity_factor * tokens / self.experts_per_rank
-            )
+            tokens = (topk_idx >= 0).sum().clamp(min=1)
+            capacity = torch.ceil(
+                tokens.to(torch.float32) * (self.config.moe_config.capacity_factor / self.experts_per_rank)
+            ).to(torch.long)
 
             flat_expert = topk_idx.reshape(-1)
             valid_mask = flat_expert >= 0
@@ -184,7 +189,7 @@ class MoE(nn.Module):
 
         hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
 
-        if self.training:
+        if self.training or torch.is_grad_enabled():
             y = torch.zeros(hidden_states.shape, dtype=hidden_states.dtype, device=hidden_states.device)
 
             for i, expert in enumerate(self.experts):

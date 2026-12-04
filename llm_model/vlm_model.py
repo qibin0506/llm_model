@@ -59,6 +59,7 @@ class MultiModalProjector(nn.Module):
         pooled_vision_outputs = pooled_vision_outputs.transpose(1, 2)
 
         normed_vision_outputs = self.vision_norm(pooled_vision_outputs)
+        normed_vision_outputs = normed_vision_outputs.to(self.projector[0].weight.dtype)
 
         # (num_images, tokens_per_side*tokens_per_side, hidden_size)
         projected_vision_outputs = self.projector(normed_vision_outputs)
@@ -104,34 +105,43 @@ class VlmModel(LlmModel):
         pixel_values: Optional[torch.Tensor] = kwargs.get('pixel_values', None)
 
         has_images = False
-        if pixel_values is not None and image_mask is not None:
-            num_image_tokens_in_text = image_mask.sum().item()
+        num_image_tokens_in_text = image_mask.sum().item() if image_mask is not None else 0
 
-            if num_image_tokens_in_text > 0:
-                has_images = True
-                # (num_total_images, tokens_per_image, hidden_size)
-                image_features = self.get_image_features(pixel_values)
-                image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
-
-                num_image_features = image_features.shape[0] * image_features.shape[1]
-
-                if num_image_tokens_in_text != num_image_features:
-                    raise ValueError('num_image_tokens_in_text != num_image_features')
-
-                special_image_mask = image_mask.unsqueeze(-1).expand_as(inputs_embeds)
-                inputs_embeds = inputs_embeds.masked_scatter(
-                    special_image_mask,
-                    image_features.reshape(-1, image_features.shape[-1])
+        if num_image_tokens_in_text > 0:
+            if pixel_values is None:
+                raise ValueError(
+                    f"input_ids contains {num_image_tokens_in_text} image tokens, but pixel_values is None"
                 )
 
-        if not has_images and self.training:
-            num_patches = self.multi_modal_projector.patches_per_image ** 2
-            dummy_vision = torch.zeros(
-                (1, num_patches, self.vlm_config.vision_hidden_size),
-                device=inputs_embeds.device,
-                dtype=inputs_embeds.dtype,
+            has_images = True
+            # (num_total_images, tokens_per_image, hidden_size)
+            image_features = self.get_image_features(pixel_values)
+            image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
+
+            num_image_features = image_features.shape[0] * image_features.shape[1]
+
+            if num_image_tokens_in_text != num_image_features:
+                raise ValueError('num_image_tokens_in_text != num_image_features')
+
+            special_image_mask = image_mask.unsqueeze(-1).expand_as(inputs_embeds)
+            inputs_embeds = inputs_embeds.masked_scatter(
+                special_image_mask,
+                image_features.reshape(-1, image_features.shape[-1])
             )
-            dummy_proj = self.multi_modal_projector(dummy_vision)
-            inputs_embeds = inputs_embeds + dummy_proj.sum().to(inputs_embeds.dtype) * 0.0
+
+        if not has_images and self.training:
+            vision_dtype = inputs_embeds.dtype
+            if isinstance(self.vision_tower, nn.Module):
+                vt_param = next(self.vision_tower.parameters(), None)
+                if vt_param is not None:
+                    vision_dtype = vt_param.dtype
+
+            dummy_pixels = torch.zeros(
+                (1, 3, self.vlm_config.image_size, self.vlm_config.image_size),
+                device=inputs_embeds.device,
+                dtype=vision_dtype,
+            )
+            dummy_features = self.get_image_features(dummy_pixels)
+            inputs_embeds = inputs_embeds + dummy_features.sum().to(inputs_embeds.dtype) * 0.0
 
         return inputs_embeds

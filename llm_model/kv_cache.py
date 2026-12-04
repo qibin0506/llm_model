@@ -125,6 +125,8 @@ class KVCache:
             if end_idx > self.max_capacity:
                 raise ValueError(f"KVCache capacity exceeded: max {self.max_capacity}, but trying to reach {end_idx}")
 
+            key_states = key_states.to(dtype=self.key_cache[layer_idx].dtype, device=self.key_cache[layer_idx].device)
+            value_states = value_states.to(dtype=self.value_cache[layer_idx].dtype, device=self.value_cache[layer_idx].device)
             self.key_cache[layer_idx][..., current_len:end_idx, :] = key_states
             self.value_cache[layer_idx][..., current_len:end_idx, :] = value_states
 
@@ -152,6 +154,8 @@ class KVCache:
                     self.seen_tokens = input_seq_len
                 return self.key_cache[layer_idx], self.value_cache[layer_idx]
 
+            key_states = key_states.to(dtype=self.key_cache[layer_idx].dtype, device=self.key_cache[layer_idx].device)
+            value_states = value_states.to(dtype=self.value_cache[layer_idx].dtype, device=self.value_cache[layer_idx].device)
             self.key_cache[layer_idx] = torch.cat((self.key_cache[layer_idx], key_states), dim=-2)
             self.value_cache[layer_idx] = torch.cat((self.value_cache[layer_idx], value_states), dim=-2)
 

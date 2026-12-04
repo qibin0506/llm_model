@@ -80,11 +80,11 @@ def default_attention_forward(
         v = _repeat_kv(v, num_key_value_groups)
 
     # (batch, num_heads, q_seq_len, k_seq_len)
-    attn_scores = (scale * q) @ k.transpose(-1, -2)
+    attn_scores = ((scale * q) @ k.transpose(-1, -2)).float()
     if attention_mask is not None:
-        attn_scores = attn_scores + attention_mask
+        attn_scores = attn_scores + attention_mask.float()
 
-    attn_weights = F.softmax(attn_scores, dim=-1, dtype=torch.float32).to(q.dtype)
+    attn_weights = F.softmax(attn_scores, dim=-1).to(q.dtype)
     if module.training:
         attn_weights = F.dropout(attn_weights, p=drop_rate)
 
