@@ -169,7 +169,32 @@ class Config:
     def __post_init__(self):
         self._num_kv_heads_explicit = self.num_key_value_heads is not None
         if self.num_key_value_heads is None:
+            # 保持 hybrid Softmax 层在 asdict 序列化/反序列化后的 MHA 语义幂等
+            if self.hybrid_softmax_num_heads is not None and self.hybrid_softmax_num_kv_heads is None:
+                self.hybrid_softmax_num_kv_heads = self.hybrid_softmax_num_heads
             self.num_key_value_heads = self.num_attention_heads
+
+        if self.moe_config is not None:
+            mc = self.moe_config
+            if mc.intermediate_size is not None and mc.intermediate_size <= 0:
+                raise ValueError(f"moe_config.intermediate_size must be > 0, got {mc.intermediate_size}")
+            if mc.n_routed_experts is not None and mc.n_routed_experts <= 0:
+                raise ValueError(f"moe_config.n_routed_experts must be > 0, got {mc.n_routed_experts}")
+            if mc.num_experts_per_tok is not None and mc.num_experts_per_tok <= 0:
+                raise ValueError(f"moe_config.num_experts_per_tok must be > 0, got {mc.num_experts_per_tok}")
+            if (
+                mc.num_experts_per_tok is not None
+                and mc.n_routed_experts is not None
+                and mc.num_experts_per_tok > mc.n_routed_experts
+            ):
+                raise ValueError(
+                    f"moe_config.num_experts_per_tok ({mc.num_experts_per_tok}) "
+                    f"must be <= n_routed_experts ({mc.n_routed_experts})"
+                )
+            if mc.drop_tokens and mc.capacity_factor <= 0:
+                raise ValueError(
+                    f"moe_config.capacity_factor must be > 0 when drop_tokens=True, got {mc.capacity_factor}"
+                )
 
 
 @dataclass(kw_only=True)

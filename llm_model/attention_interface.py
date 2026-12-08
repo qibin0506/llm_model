@@ -3,6 +3,7 @@ from torch import nn
 import torch.nn.functional as F
 from packaging import version
 from .model_config import Config
+from .attention_masks import _make_causal_mask
 
 
 if hasattr(torch.nn.functional, 'scaled_dot_product_attention'):
@@ -30,34 +31,48 @@ def sdpa_attention_forward(
 ):
     is_gqa = num_key_value_groups > 1
     seq_len = q.shape[-2]
-    is_causal = attention_mask is None and seq_len > 1
+    k_len = k.shape[-2]
+    if attention_mask is None and seq_len > 1 and k_len > seq_len:
+        # 当 KV Cache 非空且 q_len > 1 时，PyTorch SDPA 的 is_causal=True 使用左上三角掩码而非右下因果掩码，
+        # 必须显式构造带 past_key_values_length 偏移的因果掩码。
+        attention_mask = _make_causal_mask(
+            (q.shape[0], seq_len),
+            dtype=q.dtype,
+            device=q.device,
+            past_key_values_length=k_len - seq_len,
+        )
+    if attention_mask is not None and attention_mask.is_floating_point() and attention_mask.dtype != q.dtype:
+        # 避免浮点 attention_mask 与 query dtype 不一致（如 fp16 mask 配 fp32 query）在 SDPA 中触发 RuntimeError
+        min_val = torch.finfo(q.dtype).min
+        src_masked = attention_mask <= (torch.finfo(attention_mask.dtype).min * 0.5)
+        attention_mask = attention_mask.to(dtype=q.dtype).clamp(min=min_val).masked_fill(src_masked, min_val)
+    is_causal = attention_mask is None and seq_len > 1 and k_len == seq_len
 
-    with _sdpa_kernel():
-        if is_gqa and _SDPA_SUPPORT_GQA:
-            attn = F.scaled_dot_product_attention(
-                query=q,
-                key=k,
-                value=v,
-                dropout_p=drop_rate if module.training else 0.0,
-                attn_mask=attention_mask,
-                is_causal=is_causal,
-                scale=scale,
-                enable_gqa=True
-            )
-        else:
-            if is_gqa:
-                k = _repeat_kv(k, num_key_value_groups)
-                v = _repeat_kv(v, num_key_value_groups)
+    if is_gqa and _SDPA_SUPPORT_GQA:
+        attn = F.scaled_dot_product_attention(
+            query=q,
+            key=k,
+            value=v,
+            dropout_p=drop_rate if module.training else 0.0,
+            attn_mask=attention_mask,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=True
+        )
+    else:
+        if is_gqa:
+            k = _repeat_kv(k, num_key_value_groups)
+            v = _repeat_kv(v, num_key_value_groups)
 
-            attn = F.scaled_dot_product_attention(
-                query=q,
-                key=k,
-                value=v,
-                dropout_p=drop_rate if module.training else 0.0,
-                attn_mask=attention_mask,
-                is_causal=is_causal,
-                scale=scale
-            )
+        attn = F.scaled_dot_product_attention(
+            query=q,
+            key=k,
+            value=v,
+            dropout_p=drop_rate if module.training else 0.0,
+            attn_mask=attention_mask,
+            is_causal=is_causal,
+            scale=scale
+        )
 
     # (batch, num_heads, seq_len, head_size) -> (batch, seq_len, num_heads, head_size)
     attn = attn.transpose(1, 2)
@@ -123,27 +138,21 @@ def _repeat_kv(hidden_states: torch.Tensor, num_key_value_groups: int):
     return hidden_states
 
 
-def _sdpa_kernel(enable_flash: bool = True, enable_math: bool = True, enable_mem_efficient: bool = True):
-    if version.parse(torch.__version__).release < version.parse("2.3").release:
-        return torch.backends.cuda.sdp_kernel(
-            enable_flash=enable_flash, enable_math=enable_math, enable_mem_efficient=enable_mem_efficient
-        )
-
-    backends = []
-    if enable_flash:
-        backends += [torch.nn.attention.SDPBackend.FLASH_ATTENTION]
-    if enable_math:
-        backends += [torch.nn.attention.SDPBackend.MATH]
-    if enable_mem_efficient:
-        backends += [torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION]
-
-    return torch.nn.attention.sdpa_kernel(backends)
-
-
 def _get_attn_impl(config: Config):
     attn_impl = config.attention_implementation
-    if attn_impl != 'auto':
-        if attn_impl in _SUPPORT_ATTNS:
-            return attn_impl
+    if attn_impl == 'auto':
+        return 'sdpa' if _SUPPORT_SDPA else 'default'
 
-    return 'sdpa' if _SUPPORT_SDPA else 'default'
+    if attn_impl not in _SUPPORT_ATTNS:
+        raise ValueError(
+            f"Unsupported attention_implementation: '{attn_impl}'. "
+            f"Expected one of {('auto',) + _SUPPORT_ATTNS}."
+        )
+
+    if attn_impl == 'sdpa' and not _SUPPORT_SDPA:
+        raise RuntimeError(
+            "attention_implementation='sdpa' requires PyTorch with "
+            "torch.nn.functional.scaled_dot_product_attention support."
+        )
+
+    return attn_impl

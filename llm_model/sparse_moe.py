@@ -1,4 +1,5 @@
 import math
+from contextlib import nullcontext
 from typing import Callable
 import torch
 from torch import nn
@@ -7,12 +8,29 @@ import torch.nn.init as init
 from .model_config import Config
 
 
+def _disable_autocast(device_type: str):
+    if not isinstance(device_type, str) or not device_type:
+        return nullcontext()
+    try:
+        return torch.autocast(device_type=device_type, enabled=False)
+    except (RuntimeError, ValueError, TypeError):
+        return nullcontext()
+
+
 class MoEGate(nn.Module):
     def __init__(self, config: Config):
         super().__init__()
         self.config = config
         self.top_k = config.moe_config.num_experts_per_tok
         self.n_routed_experts = config.moe_config.n_routed_experts
+        if not self.n_routed_experts or self.n_routed_experts <= 0:
+            raise ValueError(f"n_routed_experts must be > 0, got {self.n_routed_experts}")
+        if not self.top_k or self.top_k <= 0 or self.top_k > self.n_routed_experts:
+            raise ValueError(
+                f"num_experts_per_tok ({self.top_k}) must satisfy 0 < num_experts_per_tok <= n_routed_experts ({self.n_routed_experts})"
+            )
+        if not config.moe_config.intermediate_size or config.moe_config.intermediate_size <= 0:
+            raise ValueError(f"moe_config.intermediate_size must be > 0, got {config.moe_config.intermediate_size}")
         self.routed_scaling_factor = config.moe_config.routed_scaling_factor
         self.seq_aux = config.moe_config.seq_aux
 
@@ -40,21 +58,22 @@ class MoEGate(nn.Module):
             raise ValueError(f"Expected 2D or 3D tensor, got {len(orig_shape)}D")
 
         hidden_states = hidden_states.reshape(-1, h)
-        logits = F.linear(
-            hidden_states.to(torch.float32), self.weight.to(torch.float32), None
-        )
-
         is_grad_training = self.training
-        clean_logits = logits
-        if is_grad_training and self.config.moe_config.router_jitter_noise > 0:
-            noise = (torch.rand_like(logits) - 0.5) * 2.0 * self.config.moe_config.router_jitter_noise
-            logits = logits + noise
+        with _disable_autocast(hidden_states.device.type):
+            logits = F.linear(
+                hidden_states.to(torch.float32), self.weight.to(torch.float32), None
+            )
 
-        scores = logits.softmax(dim=-1, dtype=torch.float32)
+            clean_logits = logits
+            if is_grad_training and self.config.moe_config.router_jitter_noise > 0:
+                noise = (torch.rand_like(logits) - 0.5) * 2.0 * self.config.moe_config.router_jitter_noise
+                logits = logits + noise
+
+            scores = logits.softmax(dim=-1, dtype=torch.float32)
 
         ### select top-k experts
         topk_weight, topk_idx = torch.topk(
-            scores, k=self.top_k, dim=-1, sorted=False
+            scores, k=self.top_k, dim=-1, sorted=self.config.moe_config.drop_tokens
         )
 
         ### norm gate to sum 1
@@ -68,7 +87,7 @@ class MoEGate(nn.Module):
         if is_grad_training:
             if padding_mask is not None:
                 if padding_mask.shape[-1] > seq_len:
-                    current_padding_mask = padding_mask[..., -seq_len:]
+                    current_padding_mask = padding_mask[..., padding_mask.shape[-1] - seq_len:]
                 else:
                     current_padding_mask = padding_mask
 
@@ -158,7 +177,7 @@ class MoE(nn.Module):
             if padding_mask is not None:
                 seq_len = orig_shape[1] if len(orig_shape) == 3 else orig_shape[0]
                 if padding_mask.shape[-1] > seq_len:
-                    current_padding_mask = padding_mask[..., -seq_len:]
+                    current_padding_mask = padding_mask[..., padding_mask.shape[-1] - seq_len:]
                 else:
                     current_padding_mask = padding_mask
 
@@ -173,16 +192,22 @@ class MoE(nn.Module):
                 tokens.to(torch.float32) * (self.config.moe_config.capacity_factor / self.experts_per_rank)
             ).to(torch.long)
 
-            flat_expert = topk_idx.reshape(-1)
-            valid_mask = flat_expert >= 0
+            # 按 k-major 顺序展平 (K, N) -> (K * N)，确保所有 token 的 top-1 主专家优先占用容量，
+            # 避免靠前 token 的次选专家 (k >= 1) 挤占靠后 token 的首选专家 (k == 0)
+            topk_idx_kmajor = topk_idx.transpose(0, 1).reshape(-1)
+            valid_mask = topk_idx_kmajor >= 0
 
-            safe_expert = flat_expert.clamp(min=0)
+            safe_expert = topk_idx_kmajor.clamp(min=0)
             one_hot = F.one_hot(safe_expert, num_classes=self.experts_per_rank).to(torch.int32)
             one_hot[~valid_mask] = 0
 
             position_in_expert = torch.cumsum(one_hot, dim=0) - 1
             position_in_expert = position_in_expert.gather(1, safe_expert.unsqueeze(-1)).squeeze(-1)
-            mask = (valid_mask & (position_in_expert < capacity)).reshape(topk_idx.shape)
+            mask = (
+                (valid_mask & (position_in_expert < capacity))
+                .reshape(topk_idx.shape[1], topk_idx.shape[0])
+                .transpose(0, 1)
+            )
 
             topk_weight = topk_weight * mask.to(topk_weight.dtype)
             topk_idx = topk_idx.masked_fill(~mask, -1)
@@ -190,7 +215,9 @@ class MoE(nn.Module):
         hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
 
         if self.training or torch.is_grad_enabled():
-            y = torch.zeros(hidden_states.shape, dtype=hidden_states.dtype, device=hidden_states.device)
+            # 与 moe_infer 对齐：在 topk_weight.dtype (FP32) 下执行加权与跨 top-k 累加后再转回输入精度，
+            # 消除 train/eval 数值偏差并避免半精度下小路由权重下溢
+            y = torch.zeros(hidden_states.shape, dtype=topk_weight.dtype, device=hidden_states.device)
 
             for i, expert in enumerate(self.experts):
                 batch_token_idx, k_idx = torch.where(topk_idx == i)
@@ -200,15 +227,15 @@ class MoE(nn.Module):
                     expert_output = expert(expert_input)
 
                     weights = topk_weight[batch_token_idx, k_idx].unsqueeze(-1)
-                    weighted_output = expert_output * weights.to(expert_output.dtype)
+                    weighted_output = expert_output.to(topk_weight.dtype) * weights
 
-                    y.index_add_(0, batch_token_idx, weighted_output.to(y.dtype))
+                    y.index_add_(0, batch_token_idx, weighted_output)
                 else:
                     # 确保未被路由选中的专家在所有 Rank 上同样执行前向并挂载到 Autograd 图，防止 DDP / ZeRO-3 死锁
                     dummy_output = expert(hidden_states[:0])
                     y = y + (dummy_output.sum() * 0.0).to(y.dtype)
 
-            y = y.reshape(*orig_shape)
+            y = y.to(hidden_states.dtype).reshape(*orig_shape)
         else:
             y = self.moe_infer(hidden_states, topk_idx, topk_weight).reshape(*orig_shape)
 

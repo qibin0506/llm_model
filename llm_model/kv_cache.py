@@ -34,7 +34,8 @@ class KVCache:
     def check_and_reset_on_batch_shrink(self, current_batch: int) -> bool:
         cached_batch = self.get_cached_batch_size()
         if cached_batch is not None and (
-            cached_batch > current_batch
+            cached_batch == 0
+            or cached_batch > current_batch
             or (current_batch > cached_batch and current_batch % cached_batch != 0)
         ):
             self.reset()
@@ -72,7 +73,7 @@ class KVCache:
 
         if len(self.key_cache) > layer_idx and self.key_cache[layer_idx] is not None:
             old_batch = self.key_cache[layer_idx].shape[0]
-            if old_batch > current_batch or (current_batch > old_batch and current_batch % old_batch != 0):
+            if old_batch == 0 or old_batch > current_batch or (current_batch > old_batch and current_batch % old_batch != 0):
                 for idx in range(len(self.key_cache)):
                     if self.key_cache[idx] is not None and self.key_cache[idx].shape[0] == old_batch:
                         self.key_cache[idx] = None
@@ -96,6 +97,7 @@ class KVCache:
 
                 if (
                     self.key_cache[layer_idx] is not None
+                    and self.key_cache[layer_idx].shape[0] > 0
                     and self.key_cache[layer_idx].shape[0] < current_batch
                     and current_batch % self.key_cache[layer_idx].shape[0] == 0
                 ):
@@ -143,7 +145,11 @@ class KVCache:
             self.key_cache[layer_idx] = key_states
             self.value_cache[layer_idx] = value_states
         else:
-            if self.key_cache[layer_idx].shape[0] < current_batch and current_batch % self.key_cache[layer_idx].shape[0] == 0:
+            if (
+                self.key_cache[layer_idx].shape[0] > 0
+                and self.key_cache[layer_idx].shape[0] < current_batch
+                and current_batch % self.key_cache[layer_idx].shape[0] == 0
+            ):
                 repeat_factor = current_batch // self.key_cache[layer_idx].shape[0]
                 self.key_cache[layer_idx] = self.key_cache[layer_idx].repeat_interleave(repeat_factor, dim=0)
                 self.value_cache[layer_idx] = self.value_cache[layer_idx].repeat_interleave(repeat_factor, dim=0)
@@ -172,6 +178,9 @@ class KVCache:
         first_tensor = next((v for v in state_dict.values() if isinstance(v, torch.Tensor)), None)
         if first_tensor is not None:
             old_batch = first_tensor.shape[0]
+            if old_batch == 0:
+                self.recurrent_cache.pop(layer_idx, None)
+                return None
             if old_batch < current_batch:
                 if current_batch % old_batch == 0:
                     repeat_factor = current_batch // old_batch

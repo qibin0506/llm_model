@@ -18,11 +18,21 @@ def _resolve_softmax_attn_dims(config: Config, is_hybrid_softmax: bool) -> Tuple
             num_kv_heads = num_heads
         else:
             num_kv_heads = config.num_key_value_heads or num_heads
+        if config.hybrid_softmax_head_dim is None and config.head_dim is None and config.hidden_size % num_heads != 0:
+            raise ValueError(
+                f"hidden_size ({config.hidden_size}) must be divisible by num_heads ({num_heads}) "
+                f"when head_dim is not explicitly specified."
+            )
         head_dim = config.hybrid_softmax_head_dim or config.head_dim or (config.hidden_size // num_heads)
         is_gated = config.hybrid_softmax_gated
     else:
         num_heads = config.num_attention_heads
         num_kv_heads = config.num_key_value_heads or num_heads
+        if config.head_dim is None and config.hidden_size % num_heads != 0:
+            raise ValueError(
+                f"hidden_size ({config.hidden_size}) must be divisible by num_attention_heads ({num_heads}) "
+                f"when head_dim is not explicitly specified."
+            )
         head_dim = config.head_dim or (config.hidden_size // num_heads)
         is_gated = False
 
@@ -86,7 +96,8 @@ def _compute_dynamic_ntk_parameters(
     dim = int(head_dim * partial_rotary_factor)
     assert dim > 0 and dim % 2 == 0, f"RoPE rotary dim ({dim}) must be a positive even integer"
     max_position_embeddings = config.max_position_embeddings
-    factor = config.rope_config.factor
+    factor = config.rope_config.factor if config.rope_config is not None else 1.0
+    assert factor > 0, f"RoPE factor ({factor}) must be > 0"
 
     attention_factor = 1.0  # Unused in this type of RoPE
 
@@ -125,19 +136,25 @@ def _compute_yarn_parameters(
 
     dim = int(head_dim * partial_rotary_factor)
     assert dim > 0 and dim % 2 == 0, f"RoPE rotary dim ({dim}) must be a positive even integer"
-    factor = config.rope_config.factor
-    attention_factor = config.rope_config.attention_factor
-    mscale = config.rope_config.mscale
-    mscale_all_dim = config.rope_config.mscale_all_dim
+    rc = config.rope_config
+    factor = rc.factor if rc is not None else 1.0
+    attention_factor = rc.attention_factor if rc is not None else None
+    mscale = rc.mscale if rc is not None else None
+    mscale_all_dim = rc.mscale_all_dim if rc is not None else None
     original_max_position_embeddings = config.original_max_position_embeddings
 
     # NOTE: DeekSeek-V3 (and potentially other models) modify `max_position_embeddings` and have a
     # `original_max_position_embeddings` field containing the pretrained value. They use the ratio between these two
     # values to compute the default attention scaling factor, instead of using `factor`.
-    if original_max_position_embeddings:
+    assert base > 1.0, f"YaRN rope_theta ({base}) must be > 1.0"
+    if original_max_position_embeddings is not None:
+        assert original_max_position_embeddings > 0, (
+            f"original_max_position_embeddings ({original_max_position_embeddings}) must be > 0"
+        )
         factor = config.max_position_embeddings / original_max_position_embeddings
     else:
-        original_max_position_embeddings = int(config.max_position_embeddings / factor)
+        assert factor > 0, f"YaRN RoPE factor ({factor}) must be > 0"
+        original_max_position_embeddings = max(1, int(config.max_position_embeddings / factor))
 
     def get_mscale(scale, mscale=1.0):
         if scale <= 1:
@@ -153,8 +170,8 @@ def _compute_yarn_parameters(
 
     # Optional config options
     # beta_fast/beta_slow: as suggested in the paper, default to 32/1 (correspondingly)
-    beta_fast = config.rope_config.beta_fast or 32
-    beta_slow = config.rope_config.beta_slow or 1
+    beta_fast = (rc.beta_fast if rc is not None else None) or 32
+    beta_slow = (rc.beta_slow if rc is not None else None) or 1
 
     # Compute the inverse frequencies
     def find_correction_dim(num_rotations, dim, base, max_position_embeddings):

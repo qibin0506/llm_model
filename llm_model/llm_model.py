@@ -1,4 +1,5 @@
 from typing import Optional, Tuple, Dict, Any
+from contextlib import nullcontext
 import torch
 from torch import nn
 
@@ -23,6 +24,11 @@ def _parse_hybrid_ratio(ratio: str) -> Tuple[int, int]:
 
 
 def _resolve_layer_attn_type(config: Config, layer_idx: int) -> str:
+    if config.attention_type not in ('softmax', 'gated_deltanet', 'hybrid'):
+        raise ValueError(
+            f"Unsupported attention_type '{config.attention_type}'. "
+            "Supported values: 'softmax', 'gated_deltanet', 'hybrid'."
+        )
     if config.attention_type != 'hybrid':
         return config.attention_type
 
@@ -39,6 +45,33 @@ def _resolve_layer_attn_type(config: Config, layer_idx: int) -> str:
         return 'softmax'
 
 
+def _get_autocast_dtype(x: torch.Tensor) -> torch.dtype:
+    device_type = x.device.type
+    try:
+        if torch.is_autocast_enabled(device_type):
+            return torch.get_autocast_dtype(device_type)
+    except TypeError:
+        if device_type == 'cuda' and torch.is_autocast_enabled():
+            return torch.get_autocast_gpu_dtype()
+        if device_type == 'cpu' and torch.is_autocast_cpu_enabled():
+            return torch.get_autocast_cpu_dtype()
+    return x.dtype
+
+
+def _cast_to_autocast_dtype(x: torch.Tensor) -> torch.Tensor:
+    target_dtype = _get_autocast_dtype(x)
+    return x if x.dtype == target_dtype else x.to(target_dtype)
+
+
+def _disable_autocast(device_type: str):
+    if not isinstance(device_type, str) or not device_type:
+        return nullcontext()
+    try:
+        return torch.autocast(device_type=device_type, enabled=False)
+    except (RuntimeError, ValueError, TypeError):
+        return nullcontext()
+
+
 class BlockAttnRes(nn.Module):
     def __init__(self, config: Config):
         super().__init__()
@@ -46,17 +79,19 @@ class BlockAttnRes(nn.Module):
         self.norm = RMSNorm(config.hidden_size, config.norm_eps)
 
     def forward(self, blocks: list[torch.Tensor], partial_block: torch.Tensor):
+        target_dtype = partial_block.dtype
         # [N+1, B, T, D]
         if len(blocks) > 0:
-            V = torch.stack(blocks + [partial_block], dim=0)
+            aligned_blocks = [b if b.dtype == target_dtype else b.to(target_dtype) for b in blocks]
+            V = torch.stack(aligned_blocks + [partial_block], dim=0)
         else:
             V = partial_block.unsqueeze(0)
 
         K = self.norm(V)
 
         # [N+1, B, T]
-        logits = torch.einsum('d, n b t d -> n b t', self.weight, K)
-        scores = logits.softmax(dim=0)
+        logits = torch.einsum('d, n b t d -> n b t', self.weight.to(K.dtype), K)
+        scores = logits.float().softmax(dim=0).to(V.dtype)
         # [B, T, D]
         h = torch.einsum('n b t, n b t d -> b t d', scores, V)
         return h
@@ -77,10 +112,12 @@ class MLP(nn.Module):
 
 
 class RotaryEmbedding(nn.Module):
-    def __init__(self, config: Optional[Config] = None, device = None):
+    def __init__(self, config: Config, device=None):
         super().__init__()
+        if config is None:
+            raise ValueError("config must not be None for RotaryEmbedding")
 
-        if config is not None and config.rope_config is not None and config.rope_config.rope_type is not None:
+        if config.rope_config is not None and config.rope_config.rope_type is not None:
             self.rope_type = config.rope_config.rope_type
         else:
             self.rope_type = "default"
@@ -95,14 +132,47 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.register_buffer("original_inv_freq", inv_freq.clone(), persistent=False)
 
-    def _dynamic_frequency_update(self, position_ids, device):
+    def _apply(self, fn, recurse=True):
+        # 防止 model.to(bf16/fp16) / model.half() 截断 RoPE inv_freq 精度，同时正常响应设备迁移与 meta 实例化
+        orig_inv_freq = self.inv_freq
+        orig_original_inv_freq = self.original_inv_freq
+        res = super()._apply(fn, recurse=recurse)
+        for attr_name, orig_buf in (("inv_freq", orig_inv_freq), ("original_inv_freq", orig_original_inv_freq)):
+            if orig_buf is None:
+                continue
+            cur_buf = getattr(self, attr_name, None)
+            if cur_buf is None:
+                continue
+            if orig_buf.device.type == 'meta' and cur_buf.device.type != 'meta':
+                seq_len = (
+                    self.max_seq_len_cached
+                    if (
+                                attr_name == "inv_freq" and self.rope_type == "dynamic" and self.max_seq_len_cached > self.original_max_seq_len)
+                    else None
+                )
+                recomputed, attn_scaling = self.rope_init_fn(self.config, cur_buf.device, seq_len=seq_len)
+                if attr_name == "inv_freq":
+                    self.attention_scaling = attn_scaling
+                self.register_buffer(attr_name, recomputed.to(device=cur_buf.device, dtype=torch.float32),
+                                     persistent=False)
+            elif cur_buf.is_floating_point() and cur_buf.element_size() < 4:
+                self.register_buffer(attr_name, orig_buf.to(device=cur_buf.device, dtype=torch.float32),
+                                     persistent=False)
+        return res
+
+    def _dynamic_frequency_update(self, position_ids, device, is_new_sequence: bool = False):
         """
         dynamic RoPE layers should recompute `inv_freq` in the following situations:
         1 - growing beyond the cached sequence length (allow scaling)
-        2 - the current sequence length is in the original scale (avoid losing precision with small sequences)
+        2 - starting a new sequence with intermediate length (> original_max_seq_len and != cached)
+        3 - the current sequence length is in the original scale (avoid losing precision with small sequences)
         """
+        if position_ids.numel() == 0:
+            return
         seq_len = torch.max(position_ids).item() + 1
-        if seq_len > self.max_seq_len_cached:  # growth
+        if seq_len > self.max_seq_len_cached or (
+            is_new_sequence and seq_len > self.original_max_seq_len and seq_len != self.max_seq_len_cached
+        ):
             inv_freq, self.attention_scaling = self.rope_init_fn(
                 self.config, device, seq_len=seq_len
             )
@@ -114,24 +184,23 @@ class RotaryEmbedding(nn.Module):
             self.max_seq_len_cached = self.original_max_seq_len
 
     @torch.no_grad()
-    def forward(self, x, position_ids):
+    def forward(self, x, position_ids, is_new_sequence: bool = False):
         if "dynamic" == self.rope_type:
-            self._dynamic_frequency_update(position_ids, device=x.device)
+            self._dynamic_frequency_update(position_ids, device=x.device, is_new_sequence=is_new_sequence)
 
         inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1)
         position_ids_expanded = position_ids[:, None, :].float()
-        device_type = x.device.type
-        device_type = device_type if isinstance(device_type, str) and device_type != "mps" else "cpu"
-        with torch.autocast(device_type=device_type, enabled=False):
+        with _disable_autocast(x.device.type):
             freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
             emb = torch.cat((freqs, freqs), dim=-1)
             cos = emb.cos()
             sin = emb.sin()
 
-        cos = cos * self.attention_scaling
-        sin = sin * self.attention_scaling
+            cos = cos * self.attention_scaling
+            sin = sin * self.attention_scaling
 
-        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+        # 保持 FP32 返回，避免 BF16/FP16 下截断精度后再在 apply_rotary_pos_emb 中升回 FP32
+        return cos, sin
 
 
 class Attention(nn.Module):
@@ -141,7 +210,8 @@ class Attention(nn.Module):
         self.use_qk_norm = config.use_qk_norm
         self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
-        is_hybrid_softmax = (config.attention_type == 'hybrid' and _resolve_layer_attn_type(config, layer_idx) == 'softmax')
+        is_hybrid_softmax = (
+                    config.attention_type == 'hybrid' and _resolve_layer_attn_type(config, layer_idx) == 'softmax')
 
         self.num_heads, self.num_key_value_heads, self.head_size, self.is_gated = _resolve_softmax_attn_dims(
             config, is_hybrid_softmax
@@ -157,8 +227,10 @@ class Attention(nn.Module):
             q_proj_out *= 2
 
         self.q_proj = nn.Linear(self.hidden_size, q_proj_out, bias=config.attention_qkv_bias)
-        self.k_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_size, bias=config.attention_qkv_bias)
-        self.v_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_size, bias=config.attention_qkv_bias)
+        self.k_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_size,
+                                bias=config.attention_qkv_bias)
+        self.v_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_size,
+                                bias=config.attention_qkv_bias)
         self.o_proj = nn.Linear(self.num_heads * self.head_size, self.hidden_size, bias=config.attention_out_bias)
         self.attention_interface = get_attention_interface(config)
 
@@ -195,7 +267,6 @@ class Attention(nn.Module):
         # query_states (batch, seq_len, num_heads, head_size)
         # key_states (batch, seq_len, num_key_value_heads, head_size)
         # value_states (batch, seq_len, num_key_value_heads, head_size)
-        query_states = query_states.reshape(batch, seq_len, -1, self.head_size)
         key_states = key_states.reshape(batch, seq_len, -1, self.head_size)
         value_states = value_states.reshape(batch, seq_len, -1, self.head_size)
 
@@ -217,6 +288,9 @@ class Attention(nn.Module):
 
         if past_key_values is not None:
             key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+            if key_states.dtype != query_states.dtype:
+                key_states = key_states.to(query_states.dtype)
+                value_states = value_states.to(query_states.dtype)
 
         attn = self.attention_interface(
             module=self,
@@ -310,7 +384,7 @@ class DecoderLayer(nn.Module):
             partial_block = hidden_states
             h = self.attn_res_agg(blocks, partial_block) if self.attn_res_agg is not None else partial_block
             if self.layer_idx % self.layers_per_block == 0:
-                blocks.append(partial_block)
+                blocks.append(_cast_to_autocast_dtype(partial_block))
                 partial_block = None
 
             attn_out = forward_attn(self.attn_norm(h))
@@ -360,6 +434,7 @@ class LlmModel(nn.Module):
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
             [DecoderLayer(config, idx) for idx in range(config.num_hidden_layers)])
+        self._has_gated_deltanet = any(isinstance(layer.attn, GatedDeltaNet) for layer in self.layers)
 
         self.final_res_agg = BlockAttnRes(config) if config.attn_res_config is not None else None
         self.head_norm = RMSNorm(config.hidden_size, config.norm_eps)
@@ -402,6 +477,7 @@ class LlmModel(nn.Module):
                 module.weight.data.normal_(mean=0.0, std=std)
                 if module.padding_idx is not None:
                     module.weight.data[module.padding_idx].zero_()
+
             _with_gathered([module.weight], _init_embedding)
         elif isinstance(module, nn.MultiheadAttention):
             # This uses torch's original init
@@ -413,15 +489,17 @@ class LlmModel(nn.Module):
                     module.A_log.copy_(
                         torch.empty(module.num_heads, device=module.A_log.device).uniform_(0.01, 16).log_()
                     )
+
             _with_gathered([module.dt_bias, module.A_log], _init_gdn)
         elif isinstance(module, ShortConvolution):
             module._smooth_initialization()
         elif isinstance(module, MoEGate):
             def _init_moe_gate():
                 module.weight.data.normal_(mean=0.0, std=std)
+
             _with_gathered([module.weight], _init_moe_gate)
 
-    def gradient_checkpointing_enable(self, checkpoint_func = None):
+    def gradient_checkpointing_enable(self, checkpoint_func=None):
         self.is_gradient_checkpointing = True
 
         if checkpoint_func is not None:
@@ -506,13 +584,10 @@ class LlmModel(nn.Module):
 
         if self.is_gradient_checkpointing and self.training and torch.is_grad_enabled():
             use_cache = False
+            past_key_values = None
 
         if use_cache and past_key_values is None:
             past_key_values = KVCache()
-
-        # (batch, seq_len, hidden_size)
-        # for inference with past_key_values inputs_embeds.shape is (1, 1, hidden_size)
-        inputs_embeds = self.get_input_embeddings(input_ids, attention_mask, **kwargs)
 
         # seq_len
         if past_key_values is not None:
@@ -520,16 +595,38 @@ class LlmModel(nn.Module):
         past_seen_tokens = past_key_values.get_seq_len() if past_key_values is not None else 0
         full_seq_len = past_seen_tokens + seq_len
 
+        if (
+                past_key_values is not None
+                and past_key_values.max_capacity > 0
+                and self.rotary_emb is not None
+                and full_seq_len > past_key_values.max_capacity
+        ):
+            raise ValueError(
+                f"KVCache capacity exceeded: max {past_key_values.max_capacity}, but trying to reach {full_seq_len}"
+            )
+
+        # (batch, seq_len, hidden_size)
+        # for inference with past_key_values inputs_embeds.shape is (1, 1, hidden_size)
+        inputs_embeds = self.get_input_embeddings(
+            input_ids, attention_mask, past_seen_tokens=past_seen_tokens, **kwargs
+        )
+
+        is_4d_mask = False
         if attention_mask is not None:
             attention_mask = attention_mask.to(device=inputs_embeds.device)
+            is_4d_mask = (attention_mask.dim() == 4)
             assert attention_mask.shape[-1] == full_seq_len, (
                 f"attention_mask last dim ({attention_mask.shape[-1]}) must match full_seq_len ({full_seq_len})"
             )
+            if is_4d_mask:
+                assert attention_mask.shape[-2] == seq_len, (
+                    f"4D attention_mask query dim ({attention_mask.shape[-2]}) must match seq_len ({seq_len})"
+                )
 
         if position_ids is None:
-            if attention_mask is not None and has_padding is not False:
+            if attention_mask is not None and (not is_4d_mask) and has_padding is not False:
                 position_ids = (attention_mask.long().cumsum(dim=-1) - 1).clamp(min=0)
-                position_ids = position_ids[:, -seq_len:]
+                position_ids = position_ids[:, position_ids.shape[-1] - seq_len:]
             else:
                 position_ids = torch.arange(
                     past_seen_tokens,
@@ -539,13 +636,40 @@ class LlmModel(nn.Module):
         else:
             position_ids = position_ids.to(device=inputs_embeds.device)
 
-        no_padding = attention_mask is None or has_padding is False
-        layer_padding_mask = None if no_padding else attention_mask
+        if is_4d_mask and self._has_gated_deltanet:
+            raise NotImplementedError(
+                "4D packed attention_mask is not supported for GatedDeltaNet/hybrid models "
+                "because recurrent and short-conv states cannot be reset across document boundaries."
+            )
 
-        position_embeddings = self.rotary_emb(inputs_embeds, position_ids) if self.rotary_emb is not None else None
+        no_padding = (attention_mask is None or has_padding is False) and (not is_4d_mask)
+        # GatedDeltaNet / MoE 仅接受 2D padding mask；当传入方阵 4D 掩码时从对角线提取有效 token 掩码供 MoE 使用
+        if is_4d_mask:
+            if past_seen_tokens == 0 and attention_mask.shape[-2] == attention_mask.shape[-1]:
+                diag_mask = attention_mask[:, 0].diagonal(dim1=-2, dim2=-1)
+                if diag_mask.shape[0] == 1 and batch_size > 1:
+                    diag_mask = diag_mask.expand(batch_size, -1)
+
+                if attention_mask.dtype == torch.bool:
+                    layer_padding_mask = diag_mask
+                elif attention_mask.is_floating_point():
+                    layer_padding_mask = diag_mask >= -1e-4
+                else:
+                    layer_padding_mask = diag_mask != 0
+            else:
+                layer_padding_mask = None
+        else:
+            layer_padding_mask = None if no_padding else attention_mask
+        attn_mask_input = attention_mask if is_4d_mask else layer_padding_mask
+
+        position_embeddings = (
+            self.rotary_emb(inputs_embeds, position_ids, is_new_sequence=(past_seen_tokens == 0))
+            if self.rotary_emb is not None
+            else None
+        )
 
         can_skip_causal_matrix = False
-        if self.config.attention_type == 'gated_deltanet':
+        if self.rotary_emb is None:
             can_skip_causal_matrix = True
         elif no_padding:
             if seq_len == 1:
@@ -558,10 +682,10 @@ class LlmModel(nn.Module):
         else:
             # (bsz, 1, seq_len, full_seq_len)
             causal_mask = prepare_decoder_attention_mask(
-                attention_mask=layer_padding_mask,
+                attention_mask=attn_mask_input,
                 input_shape=(batch_size, seq_len),
                 past_key_values_length=past_seen_tokens,
-                dtype=inputs_embeds.dtype,
+                dtype=_get_autocast_dtype(inputs_embeds),
                 device=inputs_embeds.device
             )
 
@@ -599,7 +723,7 @@ class LlmModel(nn.Module):
                     hidden_states, aux_loss = layer_outputs, None
 
                 if blocks is not None and layer.layer_idx % layer.layers_per_block == 0:
-                    blocks.append(prev_hidden_states)
+                    blocks.append(_cast_to_autocast_dtype(prev_hidden_states))
             else:
                 hidden_states, aux_loss, blocks = layer(
                     hidden_states=hidden_states,
