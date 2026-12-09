@@ -1,6 +1,6 @@
-# 🚀 Modern LLM & VLM Modular Framework
+# 🚀 Modern LLM Modular Framework
 
-一个基于 PyTorch 构建的高性能、模块化大语言模型（LLM）与视觉语言模型（VLM）研发框架。支持 **Softmax Attention (GQA/MQA)**、**Gated DeltaNet (线性注意力)**、**混合注意力架构 (Hybrid Architecture)**、**Sparse MoE (混合专家系统)**、**Block Attention Residuals (BlockAttnRes)** 以及 **多种 RoPE 上下文扩展算法（YaRN / Dynamic NTK）**。
+一个基于 PyTorch 构建的高性能、模块化大语言模型（LLM）研发框架。支持 **Softmax Attention (GQA/MQA)**、**Gated DeltaNet (线性注意力)**、**混合注意力架构 (Hybrid Architecture)**、**Sparse MoE (混合专家系统)**、**Block Attention Residuals (BlockAttnRes)** 以及 **多种 RoPE 上下文扩展算法（YaRN / Dynamic NTK）**。
 
 ---
 
@@ -12,7 +12,6 @@
 - [第 3 章：稀疏混合专家系统 (Sparse MoE)](#第-3-章稀疏混合专家系统-sparse-moe)
 - [第 4 章：位置编码 (RoPE) 与长上下文扩展](#第-4-章位置编码-rope-与长上下文扩展)
 - [第 5 章：块级注意力残差 (Block Attention Residuals)](#第-5-章块级注意力残差-block-attention-residuals)
-- [第 6 章：多模态视觉语言模型 (VLM)](#第-6-章多模态视觉语言模型-vlm)
 - [第 7 章：模型训练与显存优化](#第-7-章模型训练与显存优化)
 - [📖 附录：全量配置参数参考手册](#-附录全量配置参数参考手册)
 
@@ -31,9 +30,7 @@
    - 支持 **Block Attention Residuals (BlockAttnRes)**，打破传统层级残差局限，提高深度网络的梯度流动与表征能力。
 4. **长上下文支持 (RoPE Variants)**：
    - 内置 Default、Dynamic NTK 缩放以及 **YaRN** (Yet Another RoPE Extrapolation) 算法。
-5. **多模态 VLM 原生集成**：
-   - 结合视觉塔 (Vision Tower) 与 2D 平均池化 Projector，支持图像 Token 动态替换与图文混合输入。
-6. **高效 KV / Recurrent Cache 管理器**：
+5. **高效 KV / Recurrent Cache 管理器**：
    - 统一管理 Transformer 的 KV Cache 和 RNN/线性注意力的 Recurrent State。
 
 ---
@@ -290,66 +287,9 @@ config = Config(
 
 ---
 
-## 第 6 章：多模态视觉语言模型 (VLM)
+## 第 6 章：模型训练与显存优化
 
-`VlmModel` 继承自 `LlmModel`，内置了多模态投射器 (Projector) 和图像 Token 动态替换逻辑。
-
-### 6.1 VLM 模型定义与前向传播
-
-```python
-import torch
-from torch import nn
-from model_config import VLMConfig
-from vlm_model import VlmModel
-
-# 1. 模拟定义一个 Vision Tower (如 CLIP / SigLIP)
-class DummyVisionTower(nn.Module):
-    def __init__(self):
-        super().__init__()
-        # 输出形状: (batch_size, num_patches, vision_hidden_size)
-    def forward(self, pixel_values):
-        bsz = pixel_values.shape[0]
-        return torch.randn(bsz, 576, 1024, device=pixel_values.device)
-
-vision_tower = DummyVisionTower()
-
-# 2. 配置 VLM
-vlm_config = VLMConfig(
-    vocab_size=32000,
-    hidden_size=2048,
-    intermediate_size=5632,
-    num_hidden_layers=16,
-    num_attention_heads=16,
-    max_position_embeddings=4096,
-    
-    # 多模态专用参数
-    image_tok=31999,          # <image> 占位符 Token ID
-    image_size=336,           # 图像分辨率 336x336
-    patch_size=14,            # Patch 大小 14x14 (共 (336/14)^2 = 576 patches)
-    tokens_per_image=144,     # 投射器池化降采样后的最终图像 Token 数量 (12x12)
-    vision_hidden_size=1024,  # Vision Tower 维度
-    vision_tower=vision_tower
-)
-
-# 3. 实例化 VLM
-vlm_model = VlmModel(vlm_config).cuda()
-
-# 4. 前向传播
-# 假设输入文本中包含 144 个连续的 image_tok 占位符
-input_ids = torch.randint(0, 31000, (1, 200), device="cuda")
-input_ids[0, 10:154] = vlm_config.image_tok # 插入 144 个图像占位符
-
-pixel_values = torch.randn(1, 3, 336, 336, device="cuda") # (num_images, C, H, W)
-
-outputs = vlm_model(input_ids=input_ids, pixel_values=pixel_values)
-print("VLM Output Logits shape:", outputs['logits'].shape)
-```
-
----
-
-## 第 7 章：模型训练与显存优化
-
-### 7.1 梯度检查点 (Gradient Checkpointing)
+### 6.1 梯度检查点 (Gradient Checkpointing)
 
 激活梯度检查点可以大幅降低大模型训练时的显存占用：
 
@@ -366,7 +306,7 @@ model.gradient_checkpointing_enable()
 # model.gradient_checkpointing_disable()
 ```
 
-### 7.2 Padding Mask 与因果掩码
+### 6.2 Padding Mask 与因果掩码
 
 在前向传播时传入 `attention_mask`（以 `1` 表示真实 Token，`0` 表示 Padding）：
 
@@ -475,16 +415,3 @@ outputs = model(input_ids=input_ids, attention_mask=attention_mask)
 | `num_blocks` | `int` | `8` | 划分模型的 Block 总块数，要求 `num_hidden_layers % num_blocks == 0`。 |
 
 ---
-
-### A.6 多模态 VLM 配置 (`VLMConfig`)
-
-*(继承自 `Config` 并添加以下特有参数)*
-
-| 参数名 | 类型 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `image_tok` | `int` | **必填** | 文本序列中代表图像位置的占位符 Token ID。 |
-| `image_size` | `int` | **必填** | 输入 Vision Tower 的图像正方形分辨率 (如 `336`)。 |
-| `patch_size` | `int` | **必填** | 视觉切片 Patch 分辨率 (如 `14`)。 |
-| `tokens_per_image` | `int` | **必填** | 经过 Projector 降采样后，单张图片等价于接入大模型的 Token 数量。 |
-| `vision_hidden_size` | `int` | **必填** | Vision Tower 最后一层输出特征的隐藏维度大小。 |
-| `vision_tower` | `Callable` | **必填** | 视觉特征提取网络 PyTorch Module 实例。 |
