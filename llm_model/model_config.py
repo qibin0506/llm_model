@@ -1,6 +1,5 @@
-from typing import Optional, Callable
+from typing import Optional
 from dataclasses import dataclass, field
-import torch
 
 
 @dataclass(kw_only=True)
@@ -195,25 +194,3 @@ class Config:
                 raise ValueError(
                     f"moe_config.capacity_factor must be > 0 when drop_tokens=True, got {mc.capacity_factor}"
                 )
-
-
-@dataclass(kw_only=True)
-class VLMConfig(Config):
-    """
-    VLM (Vision-Language Model) 多模态配置，继承自 LLM Config 并扩展了处理视觉特征的特定参数。
-
-    Args:
-        image_tok (`int`): 特殊 Token 的 ID，代表文本序列中图像序列被安放和替换的占位符位置（例如 `<image>` 的 token_id）。
-        image_size (`int`): 视觉模型的输入图像尺寸（通常意味着正方形尺寸，如 336 表示 336x336）。
-        patch_size (`int`): 视觉模型将图像切分为块 (Patch) 的大小（如 14 代表 14x14 像素）。
-        tokens_per_image (`int`): 经过池化和 Projector 后，单张图片等价于接入到大模型内部的最终 Token 数量。
-        vision_hidden_size (`int`): 视觉特征提取塔（Vision Tower）最后一层的输出隐藏维度大小。
-        vision_tower (`Callable[[torch.Tensor], torch.Tensor]`): 视觉处理网络本身。入参为处理好的 pixel_values Tensor，输出视觉表征 Tensor。
-    """
-    image_tok: int
-    image_size: int
-    patch_size: int
-    tokens_per_image: int
-    vision_hidden_size: int
-    vision_tower: Callable[[torch.Tensor], torch.Tensor]
-    padding_tok: int = 0
