@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name='project_llm_model',
-    version='1.1.0',
+    version='1.1.1',
     description='LLM model',
     author='Binn Chi',
     author_email='qibin0506@gmail.com',
