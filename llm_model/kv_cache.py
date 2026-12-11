@@ -203,3 +203,45 @@ class KVCache:
 
     def update_recurrent_state(self, layer_idx: int, state_dict: Dict[str, Any]):
         self.recurrent_cache[layer_idx] = state_dict
+
+    def select_batch(self, active_indices: torch.Tensor):
+        """
+        按活跃样本索引压缩 KV Cache 与 Recurrent Cache 的 batch 维度（用于动态缩批）。
+        当 max_capacity > 0 时，仅对已写入前缀 [:cur_len] 原地搬运并缩小第 0 维视图，
+        避免整块 max_capacity 重分配导致的峰值显存翻倍。
+        """
+        if active_indices.numel() == 0:
+            self.reset()
+            return
+
+        new_batch = int(active_indices.numel())
+        for idx in range(len(self.key_cache)):
+            k = self.key_cache[idx]
+            v = self.value_cache[idx]
+            if k is None or v is None:
+                continue
+
+            idx_k = active_indices.to(device=k.device, dtype=torch.long)
+            idx_v = active_indices.to(device=v.device, dtype=torch.long)
+
+            if self.max_capacity > 0:
+                cur_len = self.lengths[idx] if idx < len(self.lengths) else 0
+                if cur_len > 0:
+                    k[:new_batch, :, :cur_len, :] = k[:, :, :cur_len, :].index_select(0, idx_k)
+                    v[:new_batch, :, :cur_len, :] = v[:, :, :cur_len, :].index_select(0, idx_v)
+                self.key_cache[idx] = k[:new_batch]
+                self.value_cache[idx] = v[:new_batch]
+            else:
+                self.key_cache[idx] = k.index_select(0, idx_k)
+                self.value_cache[idx] = v.index_select(0, idx_v)
+
+        for layer_idx, state_dict in list(self.recurrent_cache.items()):
+            if state_dict is None:
+                continue
+            new_state = {}
+            for name, val in state_dict.items():
+                if isinstance(val, torch.Tensor) and val.dim() > 0:
+                    new_state[name] = val.index_select(0, active_indices.to(device=val.device, dtype=torch.long))
+                else:
+                    new_state[name] = val
+            self.recurrent_cache[layer_idx] = new_state
